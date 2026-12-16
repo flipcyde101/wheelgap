@@ -16,12 +16,14 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tarfile
 import threading
 import urllib.error
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -163,9 +165,9 @@ def _make_sdist(name: str, version: str, *, requires_python: str | None = None) 
 
 
 def _isolated_env(home: Path) -> dict[str, str]:
-    """Strip host PIP_*/UV_*/proxy overrides and redirect config/home dirs so probes stay strictly offline."""
+    """Strip host PIP_*/UV_*/proxy/venv overrides and redirect config/home dirs so probes stay strictly offline."""
     blocked = ("PIP_", "UV_", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(blocked)}
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(blocked) and k.upper() != "VIRTUAL_ENV"}
     home_str = str(home)
     env.update(
         {
@@ -179,6 +181,153 @@ def _isolated_env(home: Path) -> dict[str, str]:
         }
     )
     return env
+
+
+def _is_default_gil_cpython_process() -> bool:
+    return sys.implementation.name == "cpython" and not sysconfig.get_config_var("Py_GIL_DISABLED")
+
+
+def _is_gil_cpython(executable: str) -> bool:
+    """Return True if `executable` is a standard (GIL-enabled) CPython interpreter."""
+    try:
+        proc = subprocess.run(
+            [
+                executable,
+                "-c",
+                "import sys, sysconfig; "
+                "print(sys.implementation.name, int(bool(sysconfig.get_config_var('Py_GIL_DISABLED'))))",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except OSError:
+        return False
+    return proc.returncode == 0 and proc.stdout.strip() == "cpython 0"
+
+
+def _host_discovery_env() -> dict[str, str]:
+    """Host environment with active virtualenv and UV_* overrides removed, for offline interpreter discovery."""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("UV_") and k.upper() != "VIRTUAL_ENV"}
+    venv = os.environ.get("VIRTUAL_ENV")
+    if venv and "PATH" in env:
+        venv_resolved = Path(venv).resolve()
+        parts = []
+        for entry in env["PATH"].split(os.pathsep):
+            if not entry:
+                continue
+            try:
+                resolved = Path(entry).resolve()
+            except OSError:
+                parts.append(entry)
+                continue
+            if resolved != venv_resolved and venv_resolved not in resolved.parents:
+                parts.append(entry)
+        env["PATH"] = os.pathsep.join(parts)
+    return env
+
+
+def _discover_installed_gil_cpython() -> str:
+    """Find an already-installed GIL CPython on the host without any network downloads.
+
+    `uv pip compile` takes its implementation and free-threaded ABI from the interpreter passed to `--python` (not from
+    `--python-version`), so running under a free-threaded `3.14t` test runner requires pinning an installed GIL CPython.
+    """
+    if _is_default_gil_cpython_process():
+        return sys.executable
+
+    candidates: list[str] = []
+    discovery_env = _host_discovery_env()
+    if UV is not None:
+        listed = subprocess.run(
+            [
+                UV,
+                "--no-config",
+                "--no-cache",
+                "--no-python-downloads",
+                "--offline",
+                "python",
+                "list",
+                "--only-installed",
+                "--output-format",
+                "json",
+            ],
+            capture_output=True,
+            text=True,
+            env=discovery_env,
+            timeout=30,
+        )
+        if listed.returncode == 0:
+            try:
+                entries = json.loads(listed.stdout)
+            except json.JSONDecodeError:
+                entries = []
+            default_cp = [
+                e
+                for e in entries
+                if isinstance(e, dict)
+                and e.get("implementation") == "cpython"
+                and e.get("variant") in (None, "default")
+                and isinstance(e.get("path"), str)
+            ]
+
+            def sort_key(entry: dict) -> tuple[int, int, int]:
+                parts = entry.get("version_parts") or {}
+                major = int(parts.get("major") or 0)
+                minor = int(parts.get("minor") or 0)
+                return (0 if (major, minor) == (3, 13) else 1 if major == 3 and minor >= 11 else 2, -major, -minor)
+
+            candidates.extend(e["path"] for e in sorted(default_cp, key=sort_key))
+
+        found = subprocess.run(
+            [
+                UV,
+                "--no-config",
+                "--no-cache",
+                "--no-python-downloads",
+                "--offline",
+                "python",
+                "find",
+                "--system",
+                "3+gil",
+            ],
+            capture_output=True,
+            text=True,
+            env=discovery_env,
+            timeout=30,
+        )
+        if found.returncode == 0 and found.stdout.strip():
+            candidates.append(found.stdout.strip().splitlines()[0])
+
+    non_venv_path = discovery_env.get("PATH")
+    for name in ("python3", "python"):
+        if hit := shutil.which(name, path=non_venv_path):
+            candidates.append(hit)
+    for fallback in ("/usr/bin/python3", "/usr/local/bin/python3"):
+        candidates.append(fallback)
+
+    current_resolved = Path(sys.executable).resolve()
+    seen: set[Path] = {current_resolved}
+    for candidate in candidates:
+        path = Path(candidate)
+        if not path.is_file():
+            continue
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if _is_gil_cpython(str(path)):
+            return str(path)
+
+    raise RuntimeError("no installed GIL CPython interpreter found for offline uv pip compile probes")
+
+
+@lru_cache(maxsize=1)
+def _find_gil_cpython() -> str:
+    return _discover_installed_gil_cpython()
 
 
 @pytest.fixture(scope="module")
@@ -571,10 +720,15 @@ def _uv_compile(
     python: str = "3.13",
     platform: str = "x86_64-manylinux_2_36",
     only_binary: bool = False,
+    python_exe: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    # Pin a GIL CPython interpreter explicitly: `uv pip compile` takes its GIL vs free-threaded ABI from the
+    # interpreter rather than `--python-version`, so a free-threaded `3.14t` runner would otherwise emit `cp313t` tags.
     args = [
         "pip",
         "compile",
+        "--python",
+        python_exe or _find_gil_cpython(),
         "--index-url",
         index_url,
         "--python-version",
@@ -1186,3 +1340,43 @@ def test_why_not_a_script_is_linked_from_readme_ci_and_mkdocs():
         assert dest.is_file(), f"broken relative docs link: {target}"
         if anchor:
             assert anchor in _doc_anchors(dest), f"broken anchor {target}#{anchor}"
+
+
+def test_isolated_env_strips_virtual_env_and_proxy_vars(tmp_path, monkeypatch):
+    monkeypatch.setenv("VIRTUAL_ENV", str(tmp_path / "ft-venv"))
+    monkeypatch.setenv("UV_PYTHON", "3.14t")
+    monkeypatch.setenv("PIP_INDEX_URL", "https://example.invalid/simple")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:8080")
+    env = _isolated_env(tmp_path)
+    assert "VIRTUAL_ENV" not in env
+    assert env["PIP_CONFIG_FILE"] == os.devnull
+    assert not any(
+        k.upper().startswith(("UV_", "PIP_", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"))
+        for k in env
+        if k != "PIP_CONFIG_FILE"
+    )
+    assert env["NO_PROXY"] == "127.0.0.1,localhost"
+
+
+def test_uv_compile_pins_gil_cpython_when_runner_is_free_threaded(tmp_path, monkeypatch):
+    # Simulate running under a free-threaded 3.14t interpreter: discovery must locate an installed GIL CPython
+    # offline and _uv_compile must pass it explicitly via --python.
+    fake_ft = tmp_path / "fake-3.14t" / "python"
+    monkeypatch.setattr(sys, "executable", str(fake_ft))
+    monkeypatch.setattr(sys.modules[__name__], "_is_default_gil_cpython_process", lambda: False)
+    gil_python = _discover_installed_gil_cpython()
+    assert Path(gil_python).resolve() != fake_ft.resolve()
+    assert _is_gil_cpython(gil_python)
+
+    recorded: list[list[str]] = []
+
+    def fake_run_uv(args: list[str], home: Path, *, stdin: str | None = None, cwd: Path | None = None):
+        recorded.append(args)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(sys.modules[__name__], "_find_gil_cpython", lambda: gil_python)
+    monkeypatch.setattr(sys.modules[__name__], "_run_uv", fake_run_uv)
+    _uv_compile(
+        "http://127.0.0.1:1/simple", tmp_path, "newglibc==1.0", platform="x86_64-manylinux_2_39", only_binary=True
+    )
+    assert recorded and recorded[0][2:4] == ["--python", gil_python]

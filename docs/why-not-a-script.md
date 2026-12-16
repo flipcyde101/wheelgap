@@ -11,6 +11,9 @@ suite in
 which serves those fixtures on a local loopback PEP 503/691 index so this page stays in step with the code. Where a
 probe uses `--only-binary=:all:` or `--dry-run --report`, it verifies wheel rejection or sdist selection (attempting a
 source build), not whether a native extension compiles on a given host (see [Source builds](differences.md#source-builds)).
+Because `uv pip compile` takes its GIL vs free-threaded ABI from its interpreter rather than `--python-version`, pass
+`--python <gil-python>` (or `--python 3+gil`) if you run the `uv pip compile` commands from a free-threaded Python
+environment.
 
 Two wheelgap features below (`--fix` in Cases 1 and 9, and `uv.lock --online` in Case 2) deliberately contact PyPI only
 for packages with PyPI provenance (`https://pypi.org/simple`), never for a local or private `--index-url` (see
