@@ -15,6 +15,10 @@ Because `uv pip compile` takes its GIL vs free-threaded ABI from its interpreter
 `--python <gil-python>` (or `--python 3+gil`) if you run the `uv pip compile` commands from a free-threaded Python
 environment.
 
+`$INDEX` in the commands below is the local index the test module starts, and the `uv.lock`, `requirements.txt`
+and `Dockerfile` files are written by the tests. To replay every case, run
+`uv run --group dev pytest tests/test_short_script_cases.py -v`.
+
 Two wheelgap features below (`--fix` in Cases 1 and 9, and `uv.lock --online` in Case 2) deliberately contact PyPI only
 for packages with PyPI provenance (`https://pypi.org/simple`), never for a local or private `--index-url` (see
 [Which package names leave the run](how-it-works.md#pypi-origin)). For those checks, the test suite verifies both the
